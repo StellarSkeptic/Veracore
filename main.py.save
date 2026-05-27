@@ -1,0 +1,539 @@
+"""VeraCore AI — Hardware Sentinel v2.0
+Industry-grade PCB DFM compliance audit tool.
+"""
+from __future__ import annotations
+
+import io
+import os
+import sys
+import tempfile
+import zipfile
+from datetime import datetime
+
+import streamlit as st
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+st.set_page_config(
+    page_title="VeraCore AI | Hardware Sentinel",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+from core.analyzer import analyze_project
+from core.models import AuditResult, Severity, Violation
+from core.renderer import render_composite_board, render_stats_chart
+from presets.manufacturers import list_presets
+from reports.pdf_generator import generate_pdf_report
+
+
+# ── Carbon Fiber theme ─────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+  .stApp {
+    background-color: #0A0A0E;
+    background-image:
+      repeating-linear-gradient(45deg,rgba(255,255,255,.012) 0,rgba(255,255,255,.012) 1px,transparent 1px,transparent 8px),
+      repeating-linear-gradient(-45deg,rgba(255,255,255,.012) 0,rgba(255,255,255,.012) 1px,transparent 1px,transparent 8px);
+  }
+  [data-testid="stSidebar"]{background:#0D0D12!important;border-right:1px solid #1E1E2E!important;}
+  [data-testid="stMetric"]{background:linear-gradient(135deg,#12121A,#1A1A28);border:1px solid #2A2A3E;border-radius:10px;padding:1rem!important;}
+  [data-testid="stMetricLabel"]{color:#7B8EC8!important;font-size:.7rem!important;letter-spacing:.12em!important;text-transform:uppercase!important;font-weight:600!important;}
+  [data-testid="stMetricValue"]{color:#E0E6FF!important;font-size:1.3rem!important;font-weight:700!important;}
+  body,p,label,span,div{color:#C8CFDF;}
+  h1,h2,h3,h4{color:#E8EEFF!important;}
+  hr{border-color:#1E1E2E!important;}
+  [data-testid="stFileUploader"]{background:#12121A;border:1px dashed #2A2A3E;border-radius:10px;padding:.5rem;}
+  [data-testid="stExpander"]{background:#12121A;border:1px solid #1E1E2E;border-radius:10px;}
+  ::-webkit-scrollbar{width:6px;}::-webkit-scrollbar-track{background:#0D0D12;}::-webkit-scrollbar-thumb{background:#2A2A3E;border-radius:3px;}
+
+  .header-bar{background:linear-gradient(90deg,#1B2AE0,#6B21A8 50%,#0F766E);height:3px;border-radius:2px;margin-bottom:1.4rem;}
+
+  .verdict-card{border-radius:14px;padding:1.6rem 2rem;text-align:center;margin-bottom:.8rem;}
+  .vp { background:linear-gradient(135deg,#0A2A1A,#0D3320);border:2px solid #22C55E;}
+  .vf { background:linear-gradient(135deg,#2A0A0A,#331010);border:2px solid #EF4444;}
+  .vw { background:linear-gradient(135deg,#2A1E05,#332508);border:2px solid #F59E0B;}
+  .verdict-title{font-size:1.7rem;font-weight:800;letter-spacing:.08em;margin-bottom:.3rem;}
+  .verdict-sub{font-size:.9rem;opacity:.8;}
+
+  .vc{background:#12121A;border:1px solid #1E1E2E;border-left:4px solid #2A2A3E;border-radius:8px;padding:.85rem 1.1rem;margin-bottom:.5rem;}
+  .vcf{border-left-color:#EF4444!important;}.vcw{border-left-color:#F59E0B!important;}
+  .vcp{border-left-color:#22C55E!important;}.vci{border-left-color:#6B7280!important;}
+  .rid{font-family:monospace;background:#1E1E2E;color:#7B8EC8;padding:.12rem .45rem;border-radius:4px;font-size:.7rem;margin-right:.4rem;}
+  .lp{display:inline-block;background:#1A1A28;border:1px solid #2A2A3E;color:#E0E6FF;padding:.15rem .6rem;border-radius:10px;font-size:.7rem;margin:.1rem;}
+  .vmeta{color:#7B8EC8;font-size:.76rem;margin-top:.35rem;}
+  .vfix{color:#D4AF37;font-size:.8rem;margin-top:.45rem;padding-top:.45rem;border-top:1px dashed #2A2A3E;}
+
+  .score-big{font-size:3.5rem;font-weight:900;line-height:1;}
+  .cat-badge{display:inline-block;background:#1A1A28;border:1px solid #2A2A3E;border-radius:12px;padding:.2rem .7rem;font-size:.72rem;color:#A0AFCC;margin:.15rem;}
+  .stat-card{background:#12121A;border:1px solid #2A2A3E;border-radius:10px;padding:1rem 1.2rem;text-align:center;}
+  .priority-badge-1{background:#3B0A0A;color:#F87171;border:1px solid #EF4444;border-radius:6px;padding:.2rem .6rem;font-size:.7rem;font-weight:700;}
+  .priority-badge-2{background:#2A1805;color:#FBBF24;border:1px solid #F59E0B;border-radius:6px;padding:.2rem .6rem;font-size:.7rem;font-weight:700;}
+  .priority-badge-3{background:#0A1F0A;color:#4ADE80;border:1px solid #22C55E;border-radius:6px;padding:.2rem .6rem;font-size:.7rem;font-weight:700;}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+def sev_class(s: Severity) -> str:
+    return {"FAILURE":"vcf","WARNING":"vcw","PASSED":"vcp","INFO":"vci"}.get(s,"vci")
+
+def sev_icon(s: Severity) -> str:
+    return {"FAILURE":"🚨","WARNING":"⚠️","PASSED":"✅","INFO":"ℹ️"}.get(s,"•")
+
+def sev_color(s: Severity) -> str:
+    return {"FAILURE":"#EF4444","WARNING":"#F59E0B","PASSED":"#22C55E","INFO":"#6B7280"}.get(s,"#6B7280")
+
+def render_violation_card(v: Violation) -> str:
+    pts_badge = (
+        f'<span style="color:#7B8EC8;font-size:.72rem;margin-left:.4rem;">📍 {len(v.violation_points)} location(s)</span>'
+        if v.violation_points else ""
+    )
+    meta = ""
+    if v.measured or v.required:
+        meta = '<div class="vmeta">'
+        if v.measured: meta += f"<b>Measured:</b> {v.measured} &nbsp;"
+        if v.required: meta += f"<b>Required:</b> {v.required}"
+        meta += "</div>"
+    fix = f'<div class="vfix"><b>💡 Fix:</b> {v.fix_suggestion}</div>' if v.fix_suggestion else ""
+    layer_badge = f'<span class="lp">{v.layer}</span>' if v.layer else ""
+    return f"""<div class="vc {sev_class(v.severity)}">
+      <div><span class="rid">{v.rule_id}</span><b style="color:#E8EEFF;">{v.rule_name}</b>
+      {layer_badge}{pts_badge}</div>
+      <div style="color:#C8CFDF;margin-top:.35rem;">{sev_icon(v.severity)} {v.message}</div>
+      {meta}{fix}</div>"""
+
+
+# ── Header ─────────────────────────────────────────────────────────────────────
+st.markdown('<div class="header-bar"></div>', unsafe_allow_html=True)
+c1, c2 = st.columns([3, 1])
+with c1:
+    st.markdown("# 🛡️ VeraCore AI — Hardware Sentinel")
+    st.markdown("<p style='color:#7B8EC8;font-size:.9rem;letter-spacing:.05em;margin-top:-.9rem;'>INDUSTRY-GRADE PCB DFM COMPLIANCE AUDIT · v2.0</p>", unsafe_allow_html=True)
+with c2:
+    st.markdown("<div style='text-align:right;padding-top:1.6rem;'><span style='color:#D4AF37;font-size:.72rem;letter-spacing:.15em;'>20 DFM RULES · 5 MANUFACTURERS</span></div>", unsafe_allow_html=True)
+st.markdown("---")
+
+
+# ── Sidebar ────────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("### 📁 Upload Gerber Project")
+    st.markdown("<p style='color:#7B8EC8;font-size:.78rem;'>Upload all manufacturing files at once. VeraCore auto-detects layer types from filenames (KiCad, Eagle, Altium, EasyEDA).</p>", unsafe_allow_html=True)
+
+    uploaded_files = st.file_uploader(
+        "Select Gerber & drill files",
+        type=["gbr","ger","drl","xln","tap","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gm1"],
+        accept_multiple_files=True,
+        help="Drag and drop multiple files at once.",
+        label_visibility="collapsed",
+    )
+
+    project_name = st.text_input("Project Name", value="My PCB Project")
+
+    st.markdown("---")
+    st.markdown("### 🏭 Target Manufacturer")
+    presets = list_presets()
+    selected_idx = st.selectbox(
+        "Compliance ruleset",
+        options=list(range(len(presets))),
+        format_func=lambda i: presets[i].name,
+        index=3,
+    )
+    spec = presets[selected_idx]
+
+    with st.expander("📋 Capability sheet", expanded=False):
+        st.markdown(f"""
+        <div style='font-size:.78rem;color:#A0AFCC;line-height:1.75;'>
+        <b style='color:#E8EEFF;'>{spec.name}</b><br/>
+        <span style='color:#7B8EC8;'>{spec.description}</span><br/><br/>
+        <b style='color:#D4AF37;'>Min Trace Width</b><br/>{spec.min_trace_width_mm} mm ({spec.min_trace_width_mm*39.37:.1f} mil)<br/><br/>
+        <b style='color:#D4AF37;'>Min Trace Spacing</b><br/>{spec.min_trace_spacing_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Min Drill Diameter</b><br/>{spec.min_drill_diameter_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Min Annular Ring</b><br/>{spec.min_annular_ring_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Cu → Edge Clearance</b><br/>{spec.min_copper_to_edge_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Max Board Size</b><br/>{spec.max_board_size_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Soldermask Dam</b><br/>{spec.min_soldermask_dam_mm} mm<br/><br/>
+        <b style='color:#D4AF37;'>Drill Aspect Ratio</b><br/>≤ {spec.max_aspect_ratio}:1<br/><br/>
+        <i style='color:#7B8EC8;'>{spec.notes}</i>
+        </div>""", unsafe_allow_html=True)
+
+    st.markdown("---")
+    st.markdown("### 🧪 Sample Project")
+    samples_dir = os.path.join(os.path.dirname(__file__), "samples")
+
+    if os.path.isdir(samples_dir):
+        sample_files = sorted(
+            f for f in os.listdir(samples_dir)
+            if os.path.isfile(os.path.join(samples_dir, f))
+        )
+        st.markdown(
+            "<p style='color:#7B8EC8;font-size:.78rem;'>"
+            "50mm×40mm 2-layer demo board with intentional DFM violations "
+            "(acid trap, thin trace, edge clearance, isolated pad).</p>",
+            unsafe_allow_html=True,
+        )
+        if st.button("▶️ Run Sample Audit", use_container_width=True, type="secondary"):
+            st.session_state["use_sample"] = True
+            st.rerun()
+
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            for fn in sample_files:
+                fp = os.path.join(samples_dir, fn)
+                zf.write(fp, arcname=fn)
+        zbuf.seek(0)
+        with st.expander("📦 File list", expanded=False):
+            for fn in sample_files:
+                st.markdown(f"<span style='font-family:monospace;font-size:.78rem;color:#A0AFCC;'>{fn}</span>", unsafe_allow_html=True)
+        st.download_button("⬇️ Download as .zip", zbuf.getvalue(),
+                           file_name="veracore_demo_board.zip", mime="application/zip",
+                           use_container_width=True)
+
+    st.markdown("---")
+    st.caption("VeraCore AI v2.0 · Hardware Sentinel")
+
+
+# ── Resolve file source: upload or built-in sample ─────────────────────────────
+use_sample = st.session_state.get("use_sample", False) and not uploaded_files
+if use_sample and not uploaded_files:
+    # Show a dismiss button at the top when running sample
+    if st.sidebar.button("✖ Clear sample / upload your own", use_container_width=True):
+        st.session_state.pop("use_sample", None)
+        st.rerun()
+
+# ── Welcome / idle ────────────────────────────────────────────────────────────
+if not uploaded_files and not use_sample:
+    st.markdown("""
+    <div style='background:linear-gradient(135deg,#10101A,#141428);border:1px solid #2A2A3E;
+    border-radius:14px;padding:3rem 2.5rem;text-align:center;margin-top:.5rem;'>
+      <div style='font-size:4rem;margin-bottom:1rem;'>🔬</div>
+      <h3 style='color:#E0E6FF;margin-bottom:.5rem;'>Awaiting Project Upload</h3>
+      <p style='color:#7B8EC8;font-size:.9rem;max-width:580px;margin:0 auto;'>
+        Drop your complete Gerber file set into the sidebar. VeraCore runs
+        <b style="color:#D4AF37;">20 DFM rules</b> covering board geometry, copper physics,
+        drill constraints, acid traps, copper slivers, and edge clearance.
+      </p>
+    </div>""", unsafe_allow_html=True)
+
+    st.markdown("")
+    r = st.columns(4)
+    r[0].markdown("##### 🔍 Layer Auto-Detection\nKiCad · Eagle · Altium · EasyEDA · raw Gerber naming conventions.")
+    r[1].markdown("##### ⚗️ Physics Rules\nAcid traps · copper slivers · trace spacing · annular ring · edge clearance.")
+    r[2].markdown("##### 🏭 Manufacturer Presets\nJLCPCB · PCBWay · OSH Park · IPC-2221 Class 2 & 3.")
+    r[3].markdown("##### 📄 PDF Report\nProfessional multi-page report with every finding + exact fix instructions.")
+    st.stop()
+
+
+# ── Build file_paths from upload or sample ────────────────────────────────────
+file_paths: list[tuple[str, str]] = []
+tmp_files: list[str] = []
+
+if use_sample:
+    _sd = os.path.join(os.path.dirname(__file__), "samples")
+    for fn in sorted(os.listdir(_sd)):
+        fp = os.path.join(_sd, fn)
+        if os.path.isfile(fp):
+            file_paths.append((fp, fn))
+    _display_name = "Demo Board (sample)"
+    _file_count = len(file_paths)
+else:
+    for uf in uploaded_files:
+        suffix = os.path.splitext(uf.name)[1] or ".gbr"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(uf.getvalue())
+            file_paths.append((tmp.name, uf.name))
+            tmp_files.append(tmp.name)
+    _display_name = project_name or "Untitled"
+    _file_count = len(uploaded_files)
+
+
+# ── Run audit ──────────────────────────────────────────────────────────────────
+with st.spinner(f"🔍 Running 20 DFM rules across {_file_count} file(s) against {spec.name}..."):
+    try:
+        audit: AuditResult = analyze_project(
+            file_paths,
+            manufacturer_code=spec.code,
+            project_name=_display_name,
+        )
+    except Exception as exc:
+        st.error(f"❌ Audit engine error: {exc}")
+        st.stop()
+
+
+# ── Verdict ────────────────────────────────────────────────────────────────────
+vc_map = {"PASSED":"vp","FAILURE":"vf","WARNING":"vw"}
+vi_map = {"PASSED":"✅","FAILURE":"🚨","WARNING":"⚠️"}
+vt_map = {"PASSED":"READY FOR MANUFACTURING","FAILURE":"VIOLATIONS DETECTED — DO NOT MANUFACTURE","WARNING":"REVIEW RECOMMENDED BEFORE ORDERING"}
+vc_color = {"PASSED":"#22C55E","FAILURE":"#EF4444","WARNING":"#F59E0B"}
+
+col_v, col_s = st.columns([2, 1])
+with col_v:
+    score_color = "#22C55E" if audit.score >= 80 else "#F59E0B" if audit.score >= 50 else "#EF4444"
+    st.markdown(f"""
+    <div class="verdict-card {vc_map.get(audit.overall_status,'vw')}">
+      <div class="verdict-title" style="color:{vc_color.get(audit.overall_status,'#F59E0B')};">
+        {vi_map.get(audit.overall_status,'⚠️')} {vt_map.get(audit.overall_status,audit.overall_status)}
+      </div>
+      <div class="verdict-sub">{len(audit.failures)} critical failure(s) &nbsp;·&nbsp;
+        {len(audit.warnings)} warning(s) &nbsp;·&nbsp; {len(audit.passes)} passed checks
+      </div>
+      <div style="color:{vc_color.get(audit.overall_status,'#F59E0B')};font-size:.75rem;letter-spacing:.1em;margin-top:.5rem;">
+        AUDITED AGAINST {audit.manufacturer.upper()}
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+with col_s:
+    st.markdown(f"""
+    <div style='background:linear-gradient(135deg,#12121A,#1A1A28);border:1px solid #2A2A3E;
+    border-radius:14px;padding:1.4rem;text-align:center;'>
+      <div style="color:#7B8EC8;font-size:.68rem;letter-spacing:.12em;text-transform:uppercase;">
+        Manufacturability Score
+      </div>
+      <div class="score-big" style="color:{score_color};">{audit.score}</div>
+      <div style="color:#7B8EC8;font-size:.85rem;">/ 100</div>
+      <div style="margin-top:.6rem;font-size:.72rem;color:{score_color};">
+        {"🟢 Excellent" if audit.score>=90 else "🟡 Acceptable" if audit.score>=70 else "🟠 At Risk" if audit.score>=50 else "🔴 Do Not Order"}
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+st.markdown("---")
+
+# ── Metrics ────────────────────────────────────────────────────────────────────
+m = audit.metrics
+mc = st.columns(4)
+mc[0].metric("Board Size", f"{m['board_width_mm']:.2f} × {m['board_height_mm']:.2f} mm")
+mc[1].metric("Surface Area", f"{m['board_area_cm2']:.2f} cm²")
+mc[2].metric("Copper Layers", str(m['layer_count']))
+mc[3].metric("Drilled Holes", f"{m['total_holes']:,}")
+
+mc2 = st.columns(4)
+mc2[0].metric("Files Uploaded", str(m['total_layers']))
+mc2[1].metric("Total Apertures", str(m['total_apertures']))
+mc2[2].metric("Design Tokens", f"{m['total_tokens']:,}")
+mc2[3].metric("Est. Cost (qty 5)", f"${m['estimated_cost_usd']:.2f}")
+
+st.markdown("---")
+
+# ── Tabs ───────────────────────────────────────────────────────────────────────
+tab_findings, tab_map, tab_layers, tab_render, tab_export = st.tabs([
+    "🔎 Findings",
+    "📍 Violation Map",
+    "📚 Layer Inventory",
+    "🗺️ Board Render",
+    "📄 Export",
+])
+
+
+# ── Tab 1: Findings ────────────────────────────────────────────────────────────
+with tab_findings:
+    # Priority action list at top
+    if audit.failures:
+        st.markdown("#### 🚨 Critical Failures — Fix Before Ordering")
+        st.markdown("<p style='color:#7B8EC8;font-size:.83rem;'>These will cause factory rejection or board failure. Each one has a specific fix instruction.</p>", unsafe_allow_html=True)
+        for i, v in enumerate(audit.failures, 1):
+            st.markdown(
+                f'<span class="priority-badge-1">PRIORITY {i}</span> &nbsp;'
+                + render_violation_card(v),
+                unsafe_allow_html=True,
+            )
+
+    if audit.warnings:
+        st.markdown(f"#### ⚠️ Warnings ({len(audit.warnings)})")
+        st.markdown("<p style='color:#7B8EC8;font-size:.83rem;'>These may cause yield issues or added cost. Review before final production run.</p>", unsafe_allow_html=True)
+        for v in audit.warnings:
+            st.markdown(render_violation_card(v), unsafe_allow_html=True)
+
+    if audit.passes:
+        with st.expander(f"✅ Passed Checks ({len(audit.passes)})", expanded=False):
+            for v in audit.passes:
+                st.markdown(render_violation_card(v), unsafe_allow_html=True)
+
+    info_items = [v for v in audit.violations if v.severity == "INFO"]
+    if info_items:
+        with st.expander(f"ℹ️ Informational ({len(info_items)})", expanded=False):
+            for v in info_items:
+                st.markdown(render_violation_card(v), unsafe_allow_html=True)
+
+    # Category summary chart
+    st.markdown("---")
+    st.markdown("#### 📊 Findings by Category")
+    chart_path = render_stats_chart(audit)
+    if chart_path and os.path.exists(chart_path):
+        st.image(chart_path, use_container_width=True)
+
+
+# ── Tab 2: Violation Map ───────────────────────────────────────────────────────
+with tab_map:
+    st.markdown("#### 📍 Violation Location Map")
+    violations_with_pts = [v for v in audit.violations if v.violation_points and v.severity in ("FAILURE","WARNING")]
+
+    if not violations_with_pts:
+        st.success("✅ No geometry violations with spatial coordinates detected.", icon="🗺️")
+    else:
+        st.markdown(f"<p style='color:#7B8EC8;font-size:.83rem;'>{sum(len(v.violation_points) for v in violations_with_pts)} violation marker(s) mapped across {len(violations_with_pts)} rule(s). Red = Failure · Orange = Warning.</p>", unsafe_allow_html=True)
+
+    composite_path = render_composite_board(audit)
+    if composite_path and os.path.exists(composite_path):
+        st.image(composite_path, caption="Composite board render with violation markers", use_container_width=True)
+        # Legend
+        for v in violations_with_pts:
+            col_dot = sev_color(v.severity)
+            st.markdown(
+                f'<span style="display:inline-block;width:10px;height:10px;background:{col_dot};border-radius:50%;margin-right:6px;"></span>'
+                f'<span style="color:#C8CFDF;font-size:.8rem;">[{v.rule_id}] {v.rule_name} — {len(v.violation_points)} marker(s)</span><br/>',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.info("Board render not available — the text findings above are still complete and accurate.", icon="ℹ️")
+
+    st.markdown("---")
+    st.markdown("##### Violations with Spatial Data")
+    for v in violations_with_pts:
+        with st.expander(f"{sev_icon(v.severity)} [{v.rule_id}] {v.rule_name} — {len(v.violation_points)} location(s)"):
+            pts_table = [{"#": i+1, "X (mm)": f"{x:.3f}", "Y (mm)": f"{y:.3f}"}
+                         for i, (x,y) in enumerate(v.violation_points[:20])]
+            if pts_table:
+                st.dataframe(pts_table, hide_index=True, use_container_width=True)
+            if len(v.violation_points) > 20:
+                st.caption(f"… and {len(v.violation_points)-20} more. See PDF report for full list.")
+
+
+# ── Tab 3: Layer Inventory ─────────────────────────────────────────────────────
+with tab_layers:
+    st.markdown("#### 📚 Detected Layer Inventory")
+    st.markdown("<p style='color:#7B8EC8;font-size:.83rem;'>Auto-detected from filenames. Verify each layer is correctly classified.</p>", unsafe_allow_html=True)
+
+    for layer in audit.layers:
+        ok = not layer.parse_error
+        border_col = "#22C55E" if ok else "#EF4444"
+        geo_stats = ""
+        if layer.geometry:
+            segs = len(layer.geometry.segments)
+            pads = len(layer.geometry.pads)
+            geo_stats = f"&nbsp;·&nbsp; {segs:,} trace segments &nbsp;·&nbsp; {pads:,} pad flashes"
+        st.markdown(f"""
+        <div style='background:#12121A;border:1px solid #1E1E2E;border-left:4px solid {border_col};
+        border-radius:8px;padding:.9rem 1.2rem;margin-bottom:.5rem;'>
+          <div><b style="color:#E8EEFF;">{layer.filename}</b>
+            <span class="lp">{layer.layer_type.value}</span></div>
+          <div style="color:#7B8EC8;font-size:.76rem;margin-top:.4rem;">
+            {layer.file_size_kb:.1f} KB &nbsp;·&nbsp;
+            {layer.width_mm:.2f} × {layer.height_mm:.2f} mm &nbsp;·&nbsp;
+            {len(layer.apertures)} apertures &nbsp;·&nbsp; {layer.hole_count} holes{geo_stats}
+          </div>
+          {'<div style="color:#EF4444;font-size:.78rem;margin-top:.3rem;">⚠️ ' + layer.parse_error + '</div>' if layer.parse_error else ''}
+        </div>""", unsafe_allow_html=True)
+
+
+# ── Tab 4: Board Render ────────────────────────────────────────────────────────
+with tab_render:
+    st.markdown("#### 🗺️ Composite Board Visualization")
+
+    composite_path2 = render_composite_board(audit)
+    if composite_path2 and os.path.exists(composite_path2):
+        st.image(composite_path2, caption=f"{project_name} — all layers composited", use_container_width=True)
+    else:
+        st.info("No layers rendered to images. Text audit results above are complete.", icon="ℹ️")
+
+    rendered = [l for l in audit.layers if l.render_path and os.path.exists(l.render_path)]
+    if rendered:
+        st.markdown("##### Individual Layer Renders")
+        cols = st.columns(min(3, len(rendered)))
+        for i, layer in enumerate(rendered):
+            with cols[i % len(cols)]:
+                st.image(layer.render_path, caption=f"{layer.layer_type.value}", use_container_width=True)
+
+
+# ── Tab 5: Export ──────────────────────────────────────────────────────────────
+with tab_export:
+    st.markdown("#### 📄 Export Audit Report")
+
+    col_btn, col_desc = st.columns([1, 2])
+    with col_btn:
+        if st.button("📄 Generate PDF Report", type="primary", use_container_width=True):
+            with st.spinner("Building professional PDF report..."):
+                try:
+                    pdf_bytes = generate_pdf_report(audit)
+                    st.session_state["pdf_bytes"] = pdf_bytes
+                    st.session_state["pdf_name"] = (
+                        f"VeraCore_{(project_name or 'Report').replace(' ','_')}_"
+                        f"{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+                    )
+                    st.success("✅ PDF ready for download!")
+                except Exception as exc:
+                    st.error(f"PDF generation failed: {exc}")
+
+        if "pdf_bytes" in st.session_state:
+            st.download_button(
+                "⬇️ Download PDF Report",
+                data=st.session_state["pdf_bytes"],
+                file_name=st.session_state.get("pdf_name","veracore_report.pdf"),
+                mime="application/pdf",
+                use_container_width=True,
+            )
+
+    with col_desc:
+        fail_count = len(audit.failures)
+        warn_count = len(audit.warnings)
+        pass_count = len(audit.passes)
+        pts_count  = sum(len(v.violation_points) for v in audit.violations)
+        st.markdown(f"""
+        <div style='background:#12121A;border:1px solid #2A2A3E;border-radius:10px;padding:1.2rem;'>
+          <b style="color:#E8EEFF;">What's in the Report</b>
+          <ul style="color:#A0AFCC;font-size:.83rem;margin-top:.5rem;line-height:1.8;">
+            <li>Executive summary — verdict + manufacturability score</li>
+            <li>Board metrics (size, area, layers, cost estimate)</li>
+            <li>Layer inventory table ({len(audit.layers)} files)</li>
+            <li><span style="color:#EF4444;">{fail_count} critical failures</span> with exact fix instructions</li>
+            <li><span style="color:#F59E0B;">{warn_count} warnings</span> with remediation steps</li>
+            <li><span style="color:#22C55E;">{pass_count} passed checks</span></li>
+            <li>{pts_count} violation coordinates for your CAD tool</li>
+            <li>Manufacturer capability sheet reference</li>
+          </ul>
+        </div>""", unsafe_allow_html=True)
+
+    st.markdown("---")
+    st.markdown("##### Raw Findings Export")
+    import json
+    raw_data = [
+        {
+            "rule_id": v.rule_id,
+            "rule_name": v.rule_name,
+            "category": v.category,
+            "severity": v.severity,
+            "message": v.message,
+            "layer": v.layer,
+            "measured": v.measured,
+            "required": v.required,
+            "fix_suggestion": v.fix_suggestion,
+            "violation_count": len(v.violation_points),
+            "violation_points": [{"x_mm": x, "y_mm": y} for x, y in v.violation_points[:50]],
+        }
+        for v in audit.violations if v.severity != "INFO"
+    ]
+    st.download_button(
+        "⬇️ Download JSON (machine-readable)",
+        data=json.dumps({"project": project_name, "manufacturer": audit.manufacturer,
+                         "score": audit.score, "status": audit.overall_status,
+                         "findings": raw_data}, indent=2),
+        file_name=f"veracore_{(project_name or 'audit').replace(' ','_')}.json",
+        mime="application/json",
+        use_container_width=False,
+    )
+
+
+# ── Footer ─────────────────────────────────────────────────────────────────────
+st.markdown("---")
+st.caption(
+    f"🛡️ VeraCore AI v2.0 · Hardware Sentinel · "
+    f"{len(audit.violations)} total checks · {audit.manufacturer} ruleset"
+)
+
+for p in tmp_files:
+    try: os.unlink(p)
+    except Exception: pass
+
+
+
+
